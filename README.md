@@ -123,10 +123,13 @@ block or throttle outbound **465**.
   auto-retries transient failures and shows a friendly "waking up" message.
   Keep the API warm during demos with a free pinger on `/api/health`.
 - Scheduled jobs do **not** run inside the sleeping web process in production.
-  Point an external scheduler (e.g. free cron-job.org) at
-  `POST https://<render-app>/api/jobs/run` every 5 minutes with header
-  `x-cron-secret: <CRON_SECRET>`. Retries and medication reminders use
-  database leases, so overlapping triggers are safe.
+  `.github/workflows/jobs.yml` calls `POST /api/jobs/run` every 5 minutes using
+  GitHub Actions. Add `CRON_SECRET` (the value from Render) as an **Actions
+  secret** on the GitHub repo; it is never placed in a URL or committed.
+  Optionally set repo variable `API_URL` if the API hostname changes. Use
+  **Run workflow** in the Actions tab to trigger it manually. Retries and
+  reminders use database leases, so overlapping runs are safe. GitHub pauses
+  schedules on repos inactive for 60 days; use **Run workflow** if that happens.
 
 ## API reference
 

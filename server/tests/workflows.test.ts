@@ -4,6 +4,7 @@ import { reminderDueAt, zonedToUtc } from "../src/utils/time";
 import { slotFitsProfile } from "../src/utils/slots";
 import { isValidOAuthState } from "../src/utils/oauth";
 import { emailPayloadForRetry } from "../src/services/notificationService";
+import { hasValidCronSecret } from "../src/utils/cron";
 
 const date = "2026-11-27";
 const at = (hhmm: string) => zonedToUtc(date, hhmm);
@@ -33,6 +34,14 @@ test("OAuth callback requires an unmodified state cookie", () => {
     assert.equal(isValidOAuthState({ ...valid, expected: undefined }), false);
     assert.equal(isValidOAuthState({ ...valid, code: undefined }), false);
     assert.equal(isValidOAuthState({ ...valid, error: "access_denied" }), false);
+});
+
+test("job secret must match exactly and never be empty", () => {
+    assert.equal(hasValidCronSecret("s3cret", "s3cret"), true);
+    assert.equal(hasValidCronSecret("s3cre", "s3cret"), false);
+    assert.equal(hasValidCronSecret("wrong", "s3cret"), false);
+    assert.equal(hasValidCronSecret(undefined, "s3cret"), false);
+    assert.equal(hasValidCronSecret("s3cret", undefined), false);
 });
 
 test("retried email carries the original body", () => {

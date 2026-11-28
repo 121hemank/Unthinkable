@@ -1,0 +1,27 @@
+name: Clinic jobs
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry notifications and send due medication reminders
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          API_URL: ${{ vars.API_URL || 'https://clinicapi-z39u.onrender.com/api/jobs/run' }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "Add CRON_SECRET to this repository's Actions secrets"
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error --request POST \
+            --header "x-cron-secret: $CRON_SECRET" \
+            --max-time 120 --retry 2 --retry-all-errors \
+            "$API_URL"
