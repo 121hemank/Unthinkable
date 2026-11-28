@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import Login from "./pages/Login";
@@ -7,14 +7,14 @@ import PatientDashboard from "./pages/patient/PatientDashboard";
 import DoctorDashboard from "./pages/doctor/DoctorDashboard";
 import AdminDashboard from "./pages/admin/AdminDashboard";
 function HomeRedirect() {
-    const { user } = useAuth();
+    const { user, ready } = useAuth();
+    const location = useLocation();
+    if (!ready)
+        return <div className="min-h-screen flex items-center justify-center text-slate-500">Checking your session…</div>;
     if (!user)
         return <Navigate to="/login" replace/>;
-    if (user.role === "patient")
-        return <Navigate to="/patient" replace/>;
-    if (user.role === "doctor")
-        return <Navigate to="/doctor" replace/>;
-    return <Navigate to="/admin" replace/>;
+    const path = user.role === "patient" ? "/patient" : user.role === "doctor" ? "/doctor" : "/admin";
+    return <Navigate to={{ pathname: path, search: location.search }} replace/>;
 }
 export default function App() {
     return (<BrowserRouter>

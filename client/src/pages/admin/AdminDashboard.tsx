@@ -50,9 +50,12 @@ function parseHours(input: string): {
         .filter(Boolean)
         .map((chunk) => {
         const [start, end] = chunk.split("-").map((s) => s.trim());
-        return /^\d{1,2}:\d{2}$/.test(start || "") && /^\d{1,2}:\d{2}$/.test(end || "")
-            ? { start, end }
+        const hhmm = (t: string | undefined) => /^\d{1,2}:\d{2}$/.test(t || "")
+            ? `0${t}`.slice(-5)
             : null;
+        const normalizedStart = hhmm(start);
+        const normalizedEnd = hhmm(end);
+        return normalizedStart && normalizedEnd ? { start: normalizedStart, end: normalizedEnd } : null;
     })
         .filter(Boolean) as {
         start: string;

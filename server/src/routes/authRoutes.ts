@@ -1,12 +1,14 @@
 import { Router } from "express";
-import { register, login, updateMe } from "../controllers/authController";
+import { register, login, getMe, logout, updateMe } from "../controllers/authController";
 import { startGoogleOAuth, handleGoogleOAuthCallback, getCalendarLinkStatus, } from "../controllers/googleAuthController";
 import { requireAuth } from "../middleware/auth";
 const router = Router();
 router.post("/register", register);
 router.post("/login", login);
+router.post("/logout", logout);
+router.get("/me", requireAuth, getMe);
 router.put("/me", requireAuth, updateMe);
 router.get("/google", requireAuth, startGoogleOAuth);
-router.get("/google/callback", handleGoogleOAuthCallback);
+router.get("/google/callback", requireAuth, handleGoogleOAuthCallback);
 router.get("/calendar/status", requireAuth, getCalendarLinkStatus);
 export default router;

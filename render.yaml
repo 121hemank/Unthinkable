@@ -38,4 +38,10 @@ services:
         sync: false
       - key: GOOGLE_REDIRECT_URI
         sync: false # https://clinic-api.onrender.com/api/auth/google/callback
+      - key: CRON_SECRET
+        generateValue: true
+      - key: CLINIC_TIMEZONE
+        value: Asia/Kolkata
+      - key: GMAIL_SENDER_EMAIL
+        sync: false
 

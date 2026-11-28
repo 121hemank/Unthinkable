@@ -9,12 +9,10 @@ Calendar sync, and race-proof slot booking.
 - **System design write-up** (double-booking prevention, holds, leave
   conflicts, notification & LLM failure handling): [`docs/system-design.md`](./docs/system-design.md)
 
-## Demo credentials (live deployment)
+## Access
 
-| Role | How to access |
-|---|---|
-| **Admin** | `admin@clinic.com` / `Admin@123` — full admin console |
-| Doctor / Patient | Click **Register** on the live app and create your own account (patients instantly; doctors are provisioned by the admin console) |
+Create a patient account with **Register**. Doctor and admin accounts are
+provisioned by the clinic owner — no credentials are published here.
 
 > First page load after inactivity may take ~50 s — the free Render instance wakes up on demand.
 
@@ -74,8 +72,12 @@ npm run dev             # http://localhost:5173
 
 ```bash
 cd server
-npx ts-node src/scripts/createAdmin.ts   # creates admin@clinic.com / admin123
+ADMIN_EMAIL=you@clinic.com ADMIN_PASSWORD='a-long-random-password' \
+  npx ts-node src/scripts/createAdmin.ts
 ```
+
+`ADMIN_EMAIL` and `ADMIN_PASSWORD` are required; the script never prints the
+password. Rotate the password in the database if it was ever shared.
 
 There is no public "become admin" endpoint by design. Doctors are created by
 the admin console (registration always yields `patient`).
@@ -84,9 +86,10 @@ the admin console (registration always yields `patient`).
 
 All keys live in `server/.env.example` with inline explanations:
 `MONGO_URI`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `CLIENT_URL`,
-`SMTP_HOST/PORT/USER/PASS`, `EMAIL_FROM`, `GEMINI_API_KEY`,
-`GEMINI_MODEL`, `GOOGLE_CLIENT_ID/SECRET/REDIRECT_URI`, `CRON_SECRET`.
-Client needs only `VITE_API_URL`.
+`CLINIC_TIMEZONE`, `SMTP_HOST/PORT/USER/PASS`, `EMAIL_FROM`,
+`GMAIL_SENDER_EMAIL`, `GEMINI_API_KEY`, `GEMINI_MODEL`,
+`GOOGLE_CLIENT_ID/SECRET/REDIRECT_URI`, `CRON_SECRET`. Client needs only
+`VITE_API_URL`. Auth uses an HttpOnly cookie (Bearer tokens still work).
 
 Use port **587** for SMTP on cloud hosts — most providers (including Render)
 block or throttle outbound **465**.
@@ -119,20 +122,28 @@ block or throttle outbound **465**.
 - Free Render instances sleep when idle (~50 s cold start); the client
   auto-retries transient failures and shows a friendly "waking up" message.
   Keep the API warm during demos with a free pinger on `/api/health`.
+- Scheduled jobs do **not** run inside the sleeping web process in production.
+  Point an external scheduler (e.g. free cron-job.org) at
+  `POST https://<render-app>/api/jobs/run` every 5 minutes with header
+  `x-cron-secret: <CRON_SECRET>`. Retries and medication reminders use
+  database leases, so overlapping triggers are safe.
 
 ## API reference
 
-All routes prefixed with `/api`. Auth: `Authorization: Bearer <jwt>`.
+All routes prefixed with `/api`. Auth: HttpOnly `clinic_token` cookie set by
+login/register (Bearer token also accepted).
 Errors are always `{ "error": string }`; duplicate-key slot races → `409`.
 
 ### Auth (`/api/auth`)
 | Method | Route | Auth | Purpose |
 |---|---|---|---|
-| POST | `/register` | — | Register (**always** role `patient`) |
-| POST | `/login` | — | Returns JWT + user; disabled accounts get `403` |
+| POST | `/register` | — | Register (**always** role `patient`), sets auth cookie |
+| POST | `/login` | — | Sets auth cookie; disabled accounts get `403` |
+| POST | `/logout` | — | Clears auth cookie |
+| GET | `/me` | any | Current user from the database (live role/status) |
 | PUT | `/me` | any | Update own name |
-| GET | `/google` | any | Start Google OAuth (calendar + gmail.send scopes) |
-| GET | `/google/callback` | — | Stores refresh token, redirects to client |
+| GET | `/google` | any | Start Google OAuth (state cookie + calendar/gmail.send scopes) |
+| GET | `/google/callback` | any | Validates state, stores refresh token, redirects |
 | GET | `/calendar/status` | any | `{ linked }` |
 
 ### Appointments (`/api/appointments`)
@@ -175,6 +186,12 @@ Errors are always `{ "error": string }`; duplicate-key slot races → `409`.
 | Method | Route | Auth | Purpose |
 |---|---|---|---|
 | GET | `/mine` | any | Own notification log feed (bell dropdown) |
+
+### Jobs (`/api/jobs`) and config
+| Method | Route | Auth | Purpose |
+|---|---|---|---|
+| POST | `/run` | `x-cron-secret` | Retry failed notifications + send due medication reminders |
+| GET | `/config` | — | Clinic timezone used by the client |
 
 ## Database schema
 

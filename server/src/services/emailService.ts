@@ -2,6 +2,7 @@ import nodemailer from "nodemailer";
 import SMTPTransport from "nodemailer/lib/smtp-transport";
 import { google } from "googleapis";
 import mongoose from "mongoose";
+import { CLINIC_TIMEZONE } from "../utils/time";
 let transporter: nodemailer.Transporter<SMTPTransport.SentMessageInfo> | null = null;
 function getTransporter(): nodemailer.Transporter<SMTPTransport.SentMessageInfo> {
     if (transporter)
@@ -24,6 +25,7 @@ async function sendViaGmailApi(to: string, subject: string, html: string): Promi
         throw new Error("db not ready");
     const sender = await conn.db.collection("users").findOne({
         role: "doctor",
+        ...(process.env.GMAIL_SENDER_EMAIL ? { email: process.env.GMAIL_SENDER_EMAIL } : {}),
         googleRefreshToken: { $nin: [null, ""] },
     });
     if (!sender?.googleRefreshToken)
@@ -77,15 +79,15 @@ export async function sendEmail(to: string, subject: string, html: string): Prom
         }
     }
 }
-const IST_OPTS: Intl.DateTimeFormatOptions = { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" };
+const IST_OPTS: Intl.DateTimeFormatOptions = { timeZone: CLINIC_TIMEZONE, dateStyle: "medium", timeStyle: "short" };
 export const emailTemplates = {
     bookingConfirmation: (patientName: string, doctorName: string, slot: Date) => ({
         subject: "Appointment confirmed",
-        html: `<p>Hi ${patientName},</p><p>Your appointment with <strong>Dr. ${doctorName}</strong> is confirmed for <strong>${slot.toLocaleString("en-IN", IST_OPTS)}</strong> (IST).</p>`,
+        html: `<p>Hi ${patientName},</p><p>Your appointment with <strong>Dr. ${doctorName}</strong> is confirmed for <strong>${slot.toLocaleString("en-IN", IST_OPTS)}</strong> (${CLINIC_TIMEZONE}).</p>`,
     }),
     bookingConfirmationForDoctor: (doctorName: string, patientName: string, slot: Date) => ({
         subject: "Appointment confirmed",
-        html: `<p>Hi ${doctorName},</p><p>A consultation with patient <strong>${patientName}</strong> is confirmed for <strong>${slot.toLocaleString("en-IN", IST_OPTS)}</strong> (IST).</p>`,
+        html: `<p>Hi ${doctorName},</p><p>A consultation with patient <strong>${patientName}</strong> is confirmed for <strong>${slot.toLocaleString("en-IN", IST_OPTS)}</strong> (${CLINIC_TIMEZONE}).</p>`,
     }),
     cancellation: (patientName: string, doctorName: string, slot: Date, reason: string) => ({
         subject: "Appointment cancelled",
@@ -101,7 +103,7 @@ export const emailTemplates = {
     }),
     leaveConflict: (patientName: string, doctorName: string, slot: Date) => ({
         subject: "Your appointment needs to be rescheduled",
-        html: `<p>Hi ${patientName},</p><p>Dr. ${doctorName} is unavailable on ${slot.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })}. Please rebook at your convenience — we're sorry for the inconvenience.</p>`,
+        html: `<p>Hi ${patientName},</p><p>Dr. ${doctorName} is unavailable on ${slot.toLocaleDateString("en-IN", { timeZone: CLINIC_TIMEZONE })}. Please rebook at your convenience — we're sorry for the inconvenience.</p>`,
     }),
     medicationReminder: (patientName: string, medicationName: string) => ({
         subject: "Medication reminder",

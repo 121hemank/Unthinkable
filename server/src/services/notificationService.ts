@@ -4,6 +4,10 @@ import { CalendarEvent } from "../models/CalendarEvent";
 import { User } from "../models/User";
 import { sendEmail } from "./emailService";
 import { createCalendarEvent, deleteCalendarEvent } from "./calendarService";
+export function emailPayloadForRetry(params: { to: string; subject: string; html: string }) {
+    return { to: params.to, subject: params.subject, html: params.html };
+}
+
 export async function logAndSendEmail(params: {
     type: NotificationType;
     recipientId: Types.ObjectId;
@@ -16,12 +20,14 @@ export async function logAndSendEmail(params: {
         recipientId: params.recipientId,
         channel: "EMAIL" as NotificationChannel,
         status: "PENDING",
-        payload: { to: params.to, subject: params.subject },
+        lockedUntil: new Date(Date.now() + 60_000),
+        payload: emailPayloadForRetry(params),
     });
     const result = await sendEmail(params.to, params.subject, params.html);
     log.status = result.success ? "SENT" : "FAILED";
     if (!result.success)
         log.lastError = result.error;
+    log.lockedUntil = null;
     await log.save();
 }
 async function createEventForUser(params: {
@@ -51,6 +57,7 @@ async function createEventForUser(params: {
         recipientId: params.user._id,
         channel: "CALENDAR" as NotificationChannel,
         status: "PENDING",
+        lockedUntil: new Date(Date.now() + 60_000),
         payload: {
             action: "CREATE",
             appointmentId: params.appointmentId.toString(),
@@ -65,6 +72,7 @@ async function createEventForUser(params: {
     log.status = result.success ? "SENT" : "FAILED";
     if (!result.success)
         log.lastError = result.error;
+    log.lockedUntil = null;
     await log.save();
     await CalendarEvent.findOneAndUpdate({ appointmentId: params.appointmentId, userId: params.user._id }, {
         googleEventId: result.googleEventId ?? null,
@@ -124,6 +132,7 @@ export async function deleteAppointmentCalendars(appointmentId: Types.ObjectId):
                 recipientId: user._id,
                 channel: "CALENDAR" as NotificationChannel,
                 status: "PENDING",
+                lockedUntil: new Date(Date.now() + 60_000),
                 payload: {
                     action: "DELETE",
                     userId: user._id.toString(),
@@ -134,6 +143,7 @@ export async function deleteAppointmentCalendars(appointmentId: Types.ObjectId):
             log.status = result.success ? "SENT" : "FAILED";
             if (!result.success)
                 log.lastError = result.error;
+            log.lockedUntil = null;
             await log.save();
             ev.status = result.success ? "DELETED" : "FAILED";
             await ev.save();

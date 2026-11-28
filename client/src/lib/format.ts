@@ -1,6 +1,17 @@
+let clinicTimezone = "Asia/Kolkata";
+
+export function setClinicTimezone(tz?: string) {
+    if (tz)
+        clinicTimezone = tz;
+}
+
+export function clinicDate(instant = new Date()): string {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: clinicTimezone }).format(instant);
+}
+
 export function fmtSlot(iso: string): string {
     return new Date(iso).toLocaleString(undefined, {
-        timeZone: "Asia/Kolkata",
+        timeZone: clinicTimezone,
         weekday: "short",
         month: "short",
         day: "numeric",
@@ -10,7 +21,7 @@ export function fmtSlot(iso: string): string {
 }
 export function fmtTime(iso: string): string {
     return new Date(iso).toLocaleTimeString(undefined, {
-        timeZone: "Asia/Kolkata",
+        timeZone: clinicTimezone,
         hour: "2-digit",
         minute: "2-digit",
     });

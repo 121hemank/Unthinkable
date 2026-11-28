@@ -6,6 +6,7 @@ export interface IMedicationReminder extends Document {
     timeOfDay: string;
     endsAt: Date | null;
     lastSentAt: Date | null;
+    lockedUntil?: Date | null;
     active: boolean;
 }
 const medicationReminderSchema = new Schema<IMedicationReminder>({
@@ -15,6 +16,7 @@ const medicationReminderSchema = new Schema<IMedicationReminder>({
     timeOfDay: { type: String, required: true },
     endsAt: { type: Date, default: null },
     lastSentAt: { type: Date, default: null },
+    lockedUntil: { type: Date, default: null },
     active: { type: Boolean, default: true },
 });
 medicationReminderSchema.index({ active: 1, timeOfDay: 1 });

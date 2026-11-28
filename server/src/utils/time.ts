@@ -28,3 +28,17 @@ export function addDays(dateStr: string, n: number): string {
     d.setUTCDate(d.getUTCDate() + n);
     return d.toISOString().slice(0, 10);
 }
+
+export function reminderDueAt(reminder: {
+    timeOfDay: string;
+    endsAt: Date | null;
+    lastSentAt: Date | null;
+}, now: Date, today: string): Date | null {
+    if (reminder.endsAt && now > reminder.endsAt)
+        return null;
+    const [h, m] = reminder.timeOfDay.split(":").map(Number);
+    if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59)
+        return null;
+    const scheduled = zonedToUtc(today, `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`);
+    return now >= scheduled && !(reminder.lastSentAt && reminder.lastSentAt >= scheduled) ? scheduled : null;
+}

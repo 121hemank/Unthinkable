@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from "express";
-import mongoose from "mongoose";
+import mongoose, { ClientSession } from "mongoose";
 import { z } from "zod";
-import { Appointment } from "../models/Appointment";
+import { Appointment, IAppointment } from "../models/Appointment";
 import { DoctorLeave } from "../models/DoctorLeave";
 import { DoctorProfile } from "../models/DoctorProfile";
 import { SymptomForm } from "../models/SymptomForm";
@@ -12,8 +12,34 @@ import { User } from "../models/User";
 import { generatePreVisitSummary } from "../services/llmService";
 import { logAndSendEmail, syncAppointmentCalendars, deleteAppointmentCalendars, } from "../services/notificationService";
 import { emailTemplates } from "../services/emailService";
-import { CLINIC_TIMEZONE, zonedToUtc, clinicDateStr } from "../utils/time";
+import { zonedToUtc, clinicDateStr, addDays } from "../utils/time";
+import { assertSlotBookable, hhmmToMinutes, minutesToHHMM, workingDayOf } from "../utils/slots";
 const HOLD_DURATION_MS = 5 * 60 * 1000;
+
+async function notifySafely(task: () => Promise<void>, context: string) {
+    try {
+        await task();
+    }
+    catch (err: any) {
+        console.error(`[notify] ${context} failed:`, err?.message);
+    }
+}
+
+async function purgeExpiredHolds(filter: Record<string, unknown>, session?: ClientSession | null) {
+    const condition = { ...filter, status: "HELD", holdExpiresAt: { $lte: new Date() } };
+    const findQuery = Appointment.find(condition).select("_id");
+    if (session)
+        findQuery.session(session);
+    const ids = (await findQuery).map((a) => a._id);
+    if (ids.length) {
+        await SymptomForm.deleteMany({ appointmentId: { $in: ids } }, session ? { session } : undefined);
+        await PreVisitSummary.deleteMany({ appointmentId: { $in: ids } }, session ? { session } : undefined);
+    }
+    const deleteQuery = Appointment.deleteMany(condition);
+    if (session)
+        deleteQuery.session(session);
+    await deleteQuery;
+}
 const holdSlotSchema = z.object({
     doctorId: z.string(),
     slotStart: z.string().datetime(),
@@ -26,30 +52,11 @@ export async function holdSlot(req: Request, res: Response, next: NextFunction) 
         const patientId = req.user!.userId;
         const start = new Date(slotStart);
         const end = new Date(slotEnd);
-        const dateStr = clinicDateStr(start);
+        const now = new Date();
         let created;
         await session.withTransaction(async () => {
-            await Appointment.deleteMany({ doctorId, status: "HELD", holdExpiresAt: { $lte: new Date() } }, { session });
-            const now = new Date();
-            const conflict = await Appointment.findOne({
-                doctorId,
-                slotStart: start,
-                $or: [
-                    { status: "CONFIRMED" },
-                    { status: "HELD", holdExpiresAt: { $gt: now } },
-                ],
-            }).session(session);
-            if (conflict) {
-                throw Object.assign(new Error("That slot is not available"), { status: 409 });
-            }
-            const activeProfile = await DoctorProfile.findOne({ userId: doctorId, isActive: true }).session(session);
-            if (!activeProfile) {
-                throw Object.assign(new Error("This doctor is not accepting bookings"), { status: 409 });
-            }
-            const onLeave = await DoctorLeave.findOne({ doctorId, date: dateStr }).session(session);
-            if (onLeave) {
-                throw Object.assign(new Error("Doctor is on leave that day"), { status: 409 });
-            }
+            await purgeExpiredHolds({ doctorId }, session);
+            await assertSlotBookable({ doctorId, start, end, session, now });
             const docs = await Appointment.create([
                 {
                     patientId,
@@ -57,7 +64,7 @@ export async function holdSlot(req: Request, res: Response, next: NextFunction) 
                     slotStart: start,
                     slotEnd: end,
                     status: "HELD",
-                    holdExpiresAt: new Date(Date.now() + HOLD_DURATION_MS),
+                    holdExpiresAt: new Date(now.getTime() + HOLD_DURATION_MS),
                 },
             ], { session });
             created = docs[0];
@@ -75,11 +82,7 @@ export async function holdSlot(req: Request, res: Response, next: NextFunction) 
 const symptomSchema = z.object({ symptoms: z.string().min(3) });
 export async function listMyAppointments(req: Request, res: Response, next: NextFunction) {
     try {
-        await Appointment.deleteMany({
-            patientId: req.user!.userId,
-            status: "HELD",
-            holdExpiresAt: { $lt: new Date() },
-        });
+        await purgeExpiredHolds({ patientId: req.user!.userId });
         const appointments = await Appointment.find({
             patientId: req.user!.userId,
             status: { $in: ["HELD", "CONFIRMED", "COMPLETED"] },
@@ -95,6 +98,9 @@ export async function listMyAppointments(req: Request, res: Response, next: Next
 export async function getAppointmentSummary(req: Request, res: Response, next: NextFunction) {
     try {
         const { appointmentId } = req.params;
+        if (!/^[a-f\d]{24}$/i.test(appointmentId)) {
+            return res.status(400).json({ error: "Invalid appointment id" });
+        }
         const appointment = await Appointment.findOne({
             _id: appointmentId,
             patientId: req.user!.userId,
@@ -117,7 +123,13 @@ export async function submitSymptoms(req: Request, res: Response, next: NextFunc
     try {
         const { appointmentId } = req.params;
         const { symptoms } = symptomSchema.parse(req.body);
-        const appointment = await Appointment.findOne({ _id: appointmentId, patientId: req.user!.userId, status: "HELD" });
+        const appointment = await Appointment.findOne({
+            _id: appointmentId,
+            patientId: req.user!.userId,
+            status: "HELD",
+            holdExpiresAt: { $gt: new Date() },
+            slotStart: { $gt: new Date() },
+        });
         if (!appointment) {
             return res.status(404).json({ error: "No held appointment found (it may have expired)" });
         }
@@ -147,18 +159,39 @@ export async function submitSymptoms(req: Request, res: Response, next: NextFunc
     }
 }
 export async function confirmAppointment(req: Request, res: Response, next: NextFunction) {
+    const session = await mongoose.startSession();
     try {
         const { appointmentId } = req.params;
-        const appointment = await Appointment.findOneAndUpdate({ _id: appointmentId, patientId: req.user!.userId, status: "HELD" }, { status: "CONFIRMED", holdExpiresAt: null }, { new: true });
-        if (!appointment) {
-            return res.status(410).json({ error: "This hold has expired. Please pick a slot again." });
-        }
+        const now = new Date();
+        let appointment!: IAppointment;
+        await session.withTransaction(async () => {
+            const found = await Appointment.findOne({
+                _id: appointmentId,
+                patientId: req.user!.userId,
+                status: "HELD",
+                holdExpiresAt: { $gt: now },
+                slotStart: { $gt: now },
+            }).session(session);
+            if (!found) {
+                throw Object.assign(new Error("This hold has expired. Please pick a slot again."), { status: 410 });
+            }
+            appointment = found;
+            if (!await DoctorProfile.findOne({ userId: appointment.doctorId, isActive: true }).session(session)) {
+                throw Object.assign(new Error("This doctor is not accepting bookings"), { status: 409 });
+            }
+            if (await DoctorLeave.findOne({ doctorId: appointment.doctorId, date: clinicDateStr(appointment.slotStart) }).session(session)) {
+                throw Object.assign(new Error("Doctor is on leave that day"), { status: 409 });
+            }
+            appointment.status = "CONFIRMED";
+            appointment.holdExpiresAt = null;
+            await appointment.save({ session });
+        });
         const [patient, doctor] = await Promise.all([
             User.findById(appointment.patientId),
             User.findById(appointment.doctorId),
         ]);
         if (patient && doctor) {
-            void (async () => {
+            await notifySafely(async () => {
                 const tpl = emailTemplates.bookingConfirmation(patient.name, doctor.name, appointment.slotStart);
                 await logAndSendEmail({
                     type: "BOOKING_CONFIRM",
@@ -184,12 +217,15 @@ export async function confirmAppointment(req: Request, res: Response, next: Next
                     start: appointment.slotStart,
                     end: appointment.slotEnd,
                 });
-            })().catch(() => { });
+            }, "notification");
         }
         return res.json({ appointment });
     }
     catch (err) {
         next(err);
+    }
+    finally {
+        session.endSession();
     }
 }
 const rescheduleSchema = z.object({
@@ -218,20 +254,16 @@ export async function rescheduleAppointment(req: Request, res: Response, next: N
                 throw Object.assign(new Error("Pick a different slot than the current one"), { status: 400 });
             }
             oldStart = appt.slotStart;
-            const dateStr = clinicDateStr(newStart);
-            const onLeave = await DoctorLeave.findOne({ doctorId: appt.doctorId, date: dateStr }).session(session);
-            if (onLeave) {
-                throw Object.assign(new Error("Doctor is on leave that day"), { status: 409 });
-            }
-            const conflict = await Appointment.findOne({
-                _id: { $ne: appt._id },
+            const now = new Date();
+            await purgeExpiredHolds({ doctorId: appt.doctorId }, session);
+            await assertSlotBookable({
                 doctorId: appt.doctorId,
-                slotStart: newStart,
-                status: { $in: ["HELD", "CONFIRMED"] },
-            }).session(session);
-            if (conflict) {
-                throw Object.assign(new Error("That slot is not available"), { status: 409 });
-            }
+                start: newStart,
+                end: newEnd,
+                excludeId: appt._id,
+                session,
+                now,
+            });
             appt.slotStart = newStart;
             appt.slotEnd = newEnd;
             await appt.save({ session });
@@ -243,7 +275,7 @@ export async function rescheduleAppointment(req: Request, res: Response, next: N
         ]);
         if (patient && doctor) {
             const old = oldStart as unknown as Date;
-            void (async () => {
+            await notifySafely(async () => {
                 for (const [recipient, otherName] of [
                     [patient, `Dr. ${doctor.name}`],
                     [doctor, patient.name],
@@ -267,7 +299,7 @@ export async function rescheduleAppointment(req: Request, res: Response, next: N
                     start: updated!.slotStart,
                     end: updated!.slotEnd,
                 });
-            })().catch(() => { });
+            }, "notification");
         }
         return res.json({ appointment: updated });
     }
@@ -284,7 +316,10 @@ export async function cancelAppointment(req: Request, res: Response, next: NextF
         const { userId, role } = req.user!;
         const filter: Record<string, unknown> = { _id: appointmentId, status: { $in: ["HELD", "CONFIRMED"] } };
         if (role !== "admin") {
-            filter.$or = [{ patientId: userId }, { doctorId: userId }];
+            filter.$or = [
+                { patientId: userId },
+                { doctorId: userId, status: "CONFIRMED" },
+            ];
         }
         const appointment = await Appointment.findOneAndUpdate(filter, { status: "CANCELLED", holdExpiresAt: null }, { new: true });
         if (!appointment) {
@@ -295,7 +330,7 @@ export async function cancelAppointment(req: Request, res: Response, next: NextF
             User.findById(appointment.doctorId),
         ]);
         if (patient && doctor) {
-            void (async () => {
+            await notifySafely(async () => {
                 const patientTpl = emailTemplates.cancellation(patient.name, doctor.name, appointment.slotStart, "Cancelled");
                 await logAndSendEmail({
                     type: "CANCELLATION",
@@ -313,23 +348,13 @@ export async function cancelAppointment(req: Request, res: Response, next: NextF
                     html: doctorTpl.html,
                 });
                 await deleteAppointmentCalendars(appointment._id);
-            })().catch(() => { });
+            }, "notification");
         }
         return res.json({ appointment });
     }
     catch (err) {
         next(err);
     }
-}
-const WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
-function hhmmToMinutes(hhmm: string): number {
-    const [h, m] = hhmm.split(":").map(Number);
-    return h * 60 + m;
-}
-function minutesToHHMM(mins: number): string {
-    const h = String(Math.floor(mins / 60)).padStart(2, "0");
-    const m = String(mins % 60).padStart(2, "0");
-    return `${h}:${m}`;
 }
 export async function getAvailableSlots(req: Request, res: Response, next: NextFunction) {
     try {
@@ -343,16 +368,12 @@ export async function getAvailableSlots(req: Request, res: Response, next: NextF
         if (!/^[a-f\d]{24}$/i.test(doctorId)) {
             return res.status(400).json({ error: "Invalid doctorId" });
         }
-        await Appointment.deleteMany({
-            doctorId,
-            status: "HELD",
-            holdExpiresAt: { $lt: new Date() },
-        });
+        await purgeExpiredHolds({ doctorId });
         const profile = await DoctorProfile.findOne({ userId: doctorId, isActive: true });
         if (!profile) {
             return res.json({ doctorId, date, slots: [], reason: "Doctor not found or inactive" });
         }
-        const weekday = WEEKDAY_KEYS[new Date(`${date}T00:00:00.000Z`).getUTCDay()];
+        const weekday = workingDayOf(date);
         const windows = profile.workingHours[weekday] || [];
         if (windows.length === 0) {
             const hasAnyHours = Object.values(profile.workingHours).some((w) => w && w.length > 0);
@@ -369,12 +390,12 @@ export async function getAvailableSlots(req: Request, res: Response, next: NextF
         if (onLeave) {
             return res.json({ doctorId, date, slots: [], reason: `Doctor is on leave${onLeave.reason ? ` (${onLeave.reason})` : ""}` });
         }
-        const dayStart = new Date(`${date}T00:00:00.000Z`);
-        const dayEnd = new Date(`${date}T23:59:59.999Z`);
+        const dayStart = zonedToUtc(date, "00:00");
+        const dayEnd = zonedToUtc(addDays(date, 1), "00:00");
         const now = new Date();
         const bookings = await Appointment.find({
             doctorId,
-            slotStart: { $gte: dayStart, $lte: dayEnd },
+            slotStart: { $gte: dayStart, $lt: dayEnd },
             $or: [
                 { status: "CONFIRMED" },
                 { status: "HELD", holdExpiresAt: { $gt: now } },

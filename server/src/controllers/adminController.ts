@@ -8,12 +8,14 @@ import { User } from "../models/User";
 import { logAndSendEmail, deleteAppointmentCalendars } from "../services/notificationService";
 import { emailTemplates } from "../services/emailService";
 import { zonedToUtc, addDays, clinicDateStr } from "../utils/time";
-const doctorProfileSchema = z.object({
-    userId: z.string(),
-    specialization: z.string(),
-    slotDurationMinutes: z.number().int().positive().default(30),
-    workingHours: z.record(z.array(z.object({ start: z.string(), end: z.string() }))).optional(),
-});
+import { doctorProfileInputSchema } from "../utils/slots";
+
+function parseDoctorProfile(body: unknown, userId: string) {
+    if (!/^[a-f\d]{24}$/i.test(userId)) {
+        throw Object.assign(new Error("Invalid doctor userId"), { status: 400 });
+    }
+    return { userId, ...doctorProfileInputSchema.parse(body) };
+}
 export async function listDoctors(_req: Request, res: Response, next: NextFunction) {
     try {
         const [doctors, profiles] = await Promise.all([
@@ -35,7 +37,7 @@ export async function listDoctors(_req: Request, res: Response, next: NextFuncti
 }
 export async function createDoctorProfile(req: Request, res: Response, next: NextFunction) {
     try {
-        const data = doctorProfileSchema.parse(req.body);
+        const data = parseDoctorProfile(req.body, String((req.body as { userId?: string }).userId || ""));
         const existing = await DoctorProfile.findOne({ userId: data.userId }).select("_id");
         if (existing) {
             return res.status(409).json({ error: "This doctor already has a profile. Use Edit to change it." });
@@ -52,21 +54,25 @@ export async function createDoctorProfile(req: Request, res: Response, next: Nex
 }
 export async function updateDoctorProfile(req: Request, res: Response, next: NextFunction) {
     try {
-        const data = doctorProfileSchema.parse({ ...req.body, userId: req.params.userId });
+        const data = parseDoctorProfile(req.body, req.params.userId);
         const target = await User.findById(req.params.userId).select("role");
         if (!target)
             return res.status(404).json({ error: "User not found" });
         if (target.role !== "doctor") {
             return res.status(409).json({ error: "That account is not a doctor" });
         }
-        const profile = await DoctorProfile.findOneAndUpdate({ userId: req.params.userId }, { $set: data }, { new: true, upsert: true });
+        const profile = await DoctorProfile.findOneAndUpdate({ userId: req.params.userId }, { $set: data }, { new: true, upsert: true, runValidators: true });
         return res.json({ profile });
     }
     catch (err) {
         next(err);
     }
 }
-const leaveSchema = z.object({ doctorId: z.string(), date: z.string(), reason: z.string().optional() });
+const leaveSchema = z.object({
+    doctorId: z.string().regex(/^[a-f\d]{24}$/i),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    reason: z.string().optional(),
+});
 export async function markDoctorLeave(req: Request, res: Response, next: NextFunction) {
     const session = await mongoose.startSession();
     try {
@@ -78,8 +84,8 @@ export async function markDoctorLeave(req: Request, res: Response, next: NextFun
             const dayEnd = zonedToUtc(addDays(date, 1), "00:00");
             const affected = await Appointment.find({
                 doctorId,
-                status: "CONFIRMED",
-                slotStart: { $gte: dayStart, $lte: dayEnd },
+                status: { $in: ["HELD", "CONFIRMED"] },
+                slotStart: { $gte: dayStart, $lt: dayEnd },
             }).session(session);
             for (const appt of affected) {
                 appt.status = "CANCELLED";
@@ -92,13 +98,18 @@ export async function markDoctorLeave(req: Request, res: Response, next: NextFun
             const patient = await User.findById(appt.patientId);
             if (patient && doctor) {
                 const tpl = emailTemplates.leaveConflict(patient.name, doctor.name, appt.slotStart);
-                await logAndSendEmail({
-                    type: "LEAVE_CONFLICT",
-                    recipientId: patient._id,
-                    to: patient.email,
-                    subject: tpl.subject,
-                    html: tpl.html,
-                });
+                try {
+                    await logAndSendEmail({
+                        type: "LEAVE_CONFLICT",
+                        recipientId: patient._id,
+                        to: patient.email,
+                        subject: tpl.subject,
+                        html: tpl.html,
+                    });
+                }
+                catch (err: any) {
+                    console.error("[admin] leave email failed:", err?.message);
+                }
             }
             await deleteAppointmentCalendars(appt._id);
         }
@@ -155,14 +166,16 @@ export async function listAllAppointments(req: Request, res: Response, next: Nex
 }
 export async function adminCancelAppointment(req: Request, res: Response, next: NextFunction) {
     try {
-        const appt = await Appointment.findById(req.params.id);
-        if (!appt)
-            return res.status(404).json({ error: "Appointment not found" });
-        if (appt.status !== "CONFIRMED") {
-            return res.status(409).json({ error: `Only confirmed appointments can be cancelled (this one is ${appt.status})` });
+        if (!/^[a-f\d]{24}$/i.test(req.params.id)) {
+            return res.status(400).json({ error: "Invalid appointment id" });
         }
-        appt.status = "CANCELLED";
-        await appt.save();
+        const appt = await Appointment.findOneAndUpdate(
+            { _id: req.params.id, status: "CONFIRMED" },
+            { $set: { status: "CANCELLED", holdExpiresAt: null } },
+            { new: true }
+        );
+        if (!appt)
+            return res.status(404).json({ error: "Appointment not found or already cancelled" });
         const [patient, doctor] = await Promise.all([
             User.findById(appt.patientId),
             User.findById(appt.doctorId),

@@ -1,6 +1,8 @@
 import { Request, Response, NextFunction } from "express";
 import { z } from "zod";
-import { Types } from "mongoose";
+import mongoose, { Types } from "mongoose";
+import { doctorProfileInputSchema } from "../utils/slots";
+import { addDays, clinicDateStr, CLINIC_TIMEZONE, zonedToUtc } from "../utils/time";
 import { DoctorProfile } from "../models/DoctorProfile";
 import { Appointment } from "../models/Appointment";
 import { PostVisitNote } from "../models/PostVisitNote";
@@ -17,8 +19,10 @@ export async function searchDoctors(req: Request, res: Response, next: NextFunct
         };
         const filter: Record<string, unknown> = { isActive: true };
         if (specialization)
-            filter.specialization = new RegExp(specialization, "i");
-        const profiles = await DoctorProfile.find(filter).populate("userId", "name email");
+            filter.specialization = new RegExp(specialization.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        const profiles = await DoctorProfile.find(filter)
+            .populate({ path: "userId", select: "name email", match: { isActive: true } })
+            .limit(100);
         const doctors = profiles
             .filter((p) => p.userId)
             .map((p) => {
@@ -86,7 +90,7 @@ const postVisitSchema = z.object({
     }))
         .default([]),
 });
-const STANDARD_SLOTS = ["08:00", "14:00", "20:00"];
+const STANDARD_SLOTS = ["08:00", "14:00", "20:00", "22:00"];
 function frequencyToTimes(frequency: string): string[] {
     const f = frequency.toLowerCase();
     const dash = f.match(/(\d)\s*-\s*(\d)\s*-\s*(\d)/);
@@ -123,66 +127,85 @@ function frequencyToTimes(frequency: string): string[] {
     return STANDARD_SLOTS.slice(0, count);
 }
 export async function submitPostVisit(req: Request, res: Response, next: NextFunction) {
+    const session = await mongoose.startSession();
     try {
         const { appointmentId } = req.params;
         const { clinicalNotes, prescription } = postVisitSchema.parse(req.body);
+        if (!Types.ObjectId.isValid(appointmentId)) {
+            return res.status(400).json({ error: "Invalid appointment id" });
+        }
         const appointment = await Appointment.findOne({
             _id: appointmentId,
             doctorId: req.user!.userId,
-        });
+        }).session(session);
         if (!appointment) {
             return res.status(404).json({ error: "Appointment not found" });
         }
-        if (appointment.status !== "CONFIRMED") {
+        if (!["CONFIRMED", "COMPLETED"].includes(appointment.status)) {
             return res.status(409).json({ error: "Only confirmed appointments can be completed" });
         }
         if (appointment.slotStart.getTime() > Date.now()) {
             return res.status(409).json({
-                error: `This visit hasn't happened yet — notes open at ${appointment.slotStart.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" })} (IST)`,
+                error: `This visit hasn't happened yet — notes open at ${appointment.slotStart.toLocaleString("en-IN", { timeZone: CLINIC_TIMEZONE, dateStyle: "medium", timeStyle: "short" })} (${CLINIC_TIMEZONE})`,
             });
         }
-        await PostVisitNote.findOneAndUpdate(
-            { appointmentId },
-            { $set: { clinicalNotes, prescription } },
-            { upsert: true }
-        );
-        appointment.status = "COMPLETED";
-        await appointment.save();
+
+        const llmResult = await generatePostVisitSummary(clinicalNotes, prescription);
+        const llmTimes = new Map<string, string[]>();
+        if (llmResult.status === "OK" && llmResult.medicationSchedule) {
+            for (const item of llmResult.medicationSchedule) {
+                const times = (item.timeOfDay || []).filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t));
+                if (times.length)
+                    llmTimes.set(item.medicationName, times);
+            }
+        }
         const medicationSchedule = prescription.map((item) => ({
             medicationName: item.medicationName,
-            timeOfDay: frequencyToTimes(item.frequency),
+            timeOfDay: llmTimes.get(item.medicationName) || frequencyToTimes(item.frequency),
         }));
-        const llmResult = await generatePostVisitSummary(clinicalNotes, prescription);
-        await PostVisitSummary.findOneAndUpdate(
-            { appointmentId },
-            {
-                $set: {
-                    patientFriendlyText: llmResult.status === "OK" ? llmResult.patientFriendlyText : clinicalNotes,
-                    medicationSchedule,
-                    followUpSteps: llmResult.status === "OK" ? llmResult.followUpSteps : null,
-                    llmStatus: llmResult.status,
+
+        await session.withTransaction(async () => {
+            await PostVisitNote.findOneAndUpdate(
+                { appointmentId },
+                { $set: { clinicalNotes, prescription } },
+                { upsert: true, session }
+            );
+            appointment.status = "COMPLETED";
+            await appointment.save({ session });
+            await PostVisitSummary.findOneAndUpdate(
+                { appointmentId },
+                {
+                    $set: {
+                        patientFriendlyText: llmResult.status === "OK" ? llmResult.patientFriendlyText : clinicalNotes,
+                        medicationSchedule,
+                        followUpSteps: llmResult.status === "OK" ? llmResult.followUpSteps : null,
+                        llmStatus: llmResult.status,
+                    },
                 },
-            },
-            { upsert: true }
-        );
-        await MedicationReminder.deleteMany({ appointmentId });
-        for (let i = 0; i < prescription.length; i++) {
-            const item = prescription[i];
-            for (const timeOfDay of medicationSchedule[i].timeOfDay) {
-                await MedicationReminder.create({
-                    appointmentId,
+                { upsert: true, session }
+            );
+            await MedicationReminder.deleteMany({ appointmentId }, { session });
+            const visitDate = clinicDateStr(appointment.slotStart);
+            const reminders = prescription.flatMap((item) =>
+                medicationSchedule.find((s) => s.medicationName === item.medicationName)!.timeOfDay.map((timeOfDay) => ({
+                    appointmentId: appointment._id,
                     patientId: appointment.patientId,
                     medicationName: item.medicationName,
                     timeOfDay,
-                    endsAt: new Date(appointment.slotStart.getTime() + item.durationDays * 24 * 60 * 60 * 1000),
+                    endsAt: zonedToUtc(addDays(visitDate, item.durationDays), "00:00"),
                     active: true,
-                });
-            }
-        }
+                }))
+            );
+            if (reminders.length)
+                await MedicationReminder.create(reminders, { session });
+        });
         return res.json({ ok: true, llmStatus: llmResult.status });
     }
     catch (err) {
         next(err);
+    }
+    finally {
+        session.endSession();
     }
 }
 export async function getMyProfile(req: Request, res: Response, next: NextFunction) {
@@ -194,46 +217,10 @@ export async function getMyProfile(req: Request, res: Response, next: NextFuncti
         next(err);
     }
 }
-const slotTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Time must be HH:MM (24h)");
-function hhmmToMinutes(hhmm: string): number {
-    const [h, m] = hhmm.split(":").map(Number);
-    return h * 60 + m;
-}
-const myProfileSchema = z
-    .object({
-    specialization: z.string().trim().min(2),
-    slotDurationMinutes: z.number().int().min(5).max(240).optional(),
-    workingHours: z.record(z.array(z.object({ start: slotTime, end: slotTime }))).optional(),
-})
-    .superRefine((val, ctx) => {
-    if (!val.workingHours)
-        return;
-    for (const [day, windows] of Object.entries(val.workingHours)) {
-        const sorted = [...windows].sort((a, b) => a.start.localeCompare(b.start));
-        for (let i = 0; i < sorted.length; i++) {
-            if (hhmmToMinutes(sorted[i].start) >= hhmmToMinutes(sorted[i].end)) {
-                ctx.addIssue({
-                    code: z.ZodIssueCode.custom,
-                    message: `${day}: each consult window must end after it starts`,
-                    path: ["workingHours", day],
-                });
-                return;
-            }
-            if (i > 0 && sorted[i].start < sorted[i - 1].end) {
-                ctx.addIssue({
-                    code: z.ZodIssueCode.custom,
-                    message: `${day}: consult windows must not overlap — leave a gap for lunch between them`,
-                    path: ["workingHours", day],
-                });
-                return;
-            }
-        }
-    }
-});
 export async function upsertMyProfile(req: Request, res: Response, next: NextFunction) {
     try {
-        const { specialization, slotDurationMinutes, workingHours } = myProfileSchema.parse(req.body);
-        const update: Record<string, unknown> = { specialization, isActive: true };
+        const { specialization, slotDurationMinutes, workingHours } = doctorProfileInputSchema.parse(req.body);
+        const update: Record<string, unknown> = { specialization };
         if (slotDurationMinutes)
             update.slotDurationMinutes = slotDurationMinutes;
         if (workingHours) {
@@ -268,6 +255,7 @@ export async function getPatientHistory(req: Request, res: Response, next: NextF
         const hasRelationship = await Appointment.exists({
             doctorId: req.user!.userId,
             patientId,
+            status: { $in: ["CONFIRMED", "COMPLETED"] },
         });
         if (!hasRelationship) {
             return res.status(403).json({ error: "No shared appointments with this patient" });

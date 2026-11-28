@@ -24,7 +24,7 @@ export async function createCalendarEvent(refreshToken: string, summary: string,
         return { success: true, googleEventId: event.data.id ?? undefined };
     }
     catch (err: any) {
-        console.error("[calendarService] create failed:", err);
+        console.error("[calendarService] create failed:", err?.status, err?.code, err?.message);
         return { success: false, error: err?.message || "Unknown calendar error" };
     }
 }
@@ -39,7 +39,10 @@ export async function deleteCalendarEvent(refreshToken: string, googleEventId: s
         return { success: true };
     }
     catch (err: any) {
-        console.error("[calendarService] delete failed:", err);
+        if (err?.code === 404 || err?.response?.status === 404 || String(err?.message).includes("404")) {
+            return { success: true };
+        }
+        console.error("[calendarService] delete failed:", err?.status, err?.code, err?.message);
         return { success: false, error: err?.message || "Unknown calendar error" };
     }
 }

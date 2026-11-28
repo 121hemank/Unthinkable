@@ -3,7 +3,7 @@ import { api } from "../../lib/api";
 import { Appointment, DoctorListItem, PostVisitNoteT, PostVisitSummaryT, Slot, UserRef, } from "../../types";
 import { DashboardShell } from "../../components/DashboardShell";
 import { Avatar, Card, Stat, StatusBadge, btnClass, inputClass } from "../../components/ui";
-import { fmtSlot, fmtTime, whenLabel } from "../../lib/format";
+import { clinicDate, fmtSlot, fmtTime, whenLabel } from "../../lib/format";
 import { CalendarLinkCard } from "../../components/CalendarLinkCard";
 import { NotificationBell } from "../../components/NotificationBell";
 function nameOf(ref: string | UserRef): string {
@@ -22,10 +22,14 @@ function VisitSummaryPanel({ apptId }: {
     const [record, setRecord] = useState<VisitRecord | null>(null);
     const [error, setError] = useState(false);
     useEffect(() => {
-        api
+        let active = true;
+        const load = () => api
             .get(`/appointments/${apptId}/summary`)
-            .then(({ data }) => setRecord(data))
-            .catch(() => setError(true));
+            .then(({ data }) => { if (active) setRecord(data); })
+            .catch(() => { if (active) setError(true); });
+        void load();
+        const timer = setInterval(() => { void load(); }, 30000);
+        return () => { active = false; clearInterval(timer); };
     }, [apptId]);
     if (error)
         return <p className="text-sm text-urgency-high">Could not load visit summary.</p>;
@@ -133,11 +137,14 @@ function Stepper({ current }: {
     </div>);
 }
 const BOOKING_WINDOW_DAYS = 90;
-const nextDays = (n: number): string[] => Array.from({ length: n }, (_, i) => {
-    const d = new Date();
-    d.setUTCDate(d.getUTCDate() + i);
-    return d.toISOString().slice(0, 10);
-});
+const nextDays = (n: number): string[] => {
+    const first = new Date(`${clinicDate()}T00:00:00.000Z`);
+    return Array.from({ length: n }, (_, i) => {
+        const d = new Date(first);
+        d.setUTCDate(d.getUTCDate() + i);
+        return d.toISOString().slice(0, 10);
+    });
+};
 const TODAY = () => nextDays(1)[0];
 const LAST_BOOKABLE_DAY = () => nextDays(BOOKING_WINDOW_DAYS)[BOOKING_WINDOW_DAYS - 1];
 function DateField({ value, onChange }: {
@@ -399,7 +406,7 @@ export default function PatientDashboard() {
         setStep(doctor ? "slots" : "search");
         loadAppointments();
     }
-    function resumeHold(a: Appointment) {
+    async function resumeHold(a: Appointment) {
         const expiry = a.holdExpiresAt ? Date.parse(a.holdExpiresAt) : 0;
         if (expiry <= Date.now()) {
             api.post(`/appointments/${a._id}/cancel`).catch(() => { });
@@ -413,6 +420,15 @@ export default function PatientDashboard() {
         setSymptomsSaved(false);
         setStep("booking");
         window.scrollTo({ top: 0, behavior: "smooth" });
+        try {
+            const { data } = await api.get(`/appointments/${a._id}/summary`);
+            const saved: string = data.symptomForm?.rawSymptoms || "";
+            setSymptoms(saved);
+            setSymptomsSaved(Boolean(saved.trim()));
+        }
+        catch {
+            // Patient can re-enter symptoms if the summary call fails.
+        }
     }
     async function cancelAppointment(id: string) {
         try {
@@ -562,19 +578,19 @@ export default function PatientDashboard() {
         {step === "booking" && held && (<>
             <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
               <h2 className="text-lg font-semibold text-slate-900">Confirm your appointment</h2>
-              <HoldCountdown expiresAt={held.holdExpiresAt!} onExpired={() => {
+              {held.holdExpiresAt && <HoldCountdown expiresAt={held.holdExpiresAt} onExpired={() => {
                 setHeld(null);
                 setStep(doctor ? "slots" : "search");
                 setMessage({ text: "Your 5-minute hold expired — please pick a slot again.", ok: false });
                 loadAppointments();
-            }}/>
+            }}/>}
             </div>
 
             <div className="flex items-center gap-4 bg-primary-light/40 rounded-xl px-5 py-4 mb-5">
               <Avatar name={nameOf(held.doctorId)}/>
               <div>
                 <p className="font-semibold text-slate-900">Dr. {nameOf(held.doctorId)}</p>
-                <p className="text-sm text-slate-600">{fmtSlot(held.slotStart)} (IST)</p>
+                <p className="text-sm text-slate-600">{fmtSlot(held.slotStart)}</p>
               </div>
             </div>
 

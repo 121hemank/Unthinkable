@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "nodemon --exec ts-node src/server.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test": "node --test -r ts-node/register/transpile-only tests/*.test.ts"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
