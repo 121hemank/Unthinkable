@@ -21,7 +21,7 @@ export default function Register() {
             navigate("/");
         }
         catch (err: any) {
-            setError(err?.response?.data?.error || "Registration failed");
+            setError(err?.response?.data?.error || err?.message || "Registration failed");
         }
     }
 

@@ -2,7 +2,7 @@ import axios from "axios";
 
 export const api = axios.create({
     baseURL: import.meta.env.VITE_API_URL || "http://localhost:5000/api",
-    timeout: 60000,
+    timeout: 90000,
     withCredentials: true,
 });
 
@@ -29,7 +29,10 @@ api.interceptors.response.use((res) => res, async (err) => {
         return api.request(config);
     }
     if (!err?.response) {
-        return Promise.reject(new Error("The clinic server is waking up (it sleeps when idle on the free plan). Please try again in a few seconds."));
+        // Keep the message in `response.data.error` so every page's existing catch block shows it.
+        return Promise.reject(Object.assign(err, {
+            response: { status: 0, data: { error: "Cannot reach the clinic server — it may be waking up on the free plan. Try again in a few seconds." } },
+        }));
     }
     return Promise.reject(err);
 });

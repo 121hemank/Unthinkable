@@ -20,7 +20,7 @@ export default function Login() {
             navigate("/");
         }
         catch (err: any) {
-            setError(err?.response?.data?.error || (err?.response ? "Login failed" : "Cannot reach server — is it running?"));
+            setError(err?.response?.data?.error || err?.message || "Login failed");
         }
     }
 
