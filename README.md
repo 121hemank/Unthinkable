@@ -76,8 +76,12 @@ ADMIN_EMAIL=you@clinic.com ADMIN_PASSWORD='a-long-random-password' \
   npx ts-node src/scripts/createAdmin.ts
 ```
 
-`ADMIN_EMAIL` and `ADMIN_PASSWORD` are required; the script never prints the
-password. Rotate the password in the database if it was ever shared.
+`ADMIN_EMAIL` and `ADMIN_PASSWORD` are required (minimum 12 characters). The
+script creates the admin or **resets that admin's password** if the account
+already exists; it never prints the password. To rotate production credentials,
+point `MONGO_URI` at the Render database, set your chosen password in the env,
+run the script, then remove the production URI from local `.env`. Also change
+`JWT_SECRET` on Render to invalidate sessions issued with the old password.
 
 There is no public "become admin" endpoint by design. Doctors are created by
 the admin console (registration always yields `patient`).

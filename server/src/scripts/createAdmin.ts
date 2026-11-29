@@ -12,14 +12,18 @@ async function main() {
     if (!email || !password) {
         throw new Error("Set ADMIN_EMAIL and ADMIN_PASSWORD before running createAdmin");
     }
+    if (password.length < 12) {
+        throw new Error("ADMIN_PASSWORD must be at least 12 characters");
+    }
+    const passwordHash = await bcrypt.hash(password, 12);
     const existing = await User.findOne({ email });
     if (existing) {
         existing.role = "admin";
+        existing.passwordHash = passwordHash;
         await existing.save();
-        console.log(`[createAdmin] promoted existing user ${email} to admin`);
+        console.log(`[createAdmin] updated admin password for ${email}`);
     }
     else {
-        const passwordHash = await bcrypt.hash(password, 10);
         await User.create({ name: "Clinic Admin", email, passwordHash, role: "admin" });
         console.log(`[createAdmin] created admin ${email}`);
     }
